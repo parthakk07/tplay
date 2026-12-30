@@ -5,22 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 
-ART_COLORS = (
-    "#1db954",
-    "#1e90ff",
-    "#e13300",
-    "#af2896",
-    "#509bf5",
-    "#f59b23",
-    "#148a8a",
-    "#e8115b",
-    "#477d95",
-    "#8c67ab",
-    "#2d46b9",
-    "#ba5d07",
-)
-
-
 @dataclass(frozen=True)
 class Track:
     """One playable song. video_id is empty when it still needs a YouTube search."""
@@ -64,13 +48,6 @@ def format_duration(seconds: int | float | None) -> str:
     if hours:
         return f"{hours}:{minutes:02d}:{secs:02d}"
     return f"{minutes}:{secs:02d}"
-
-
-def art_color(key: str) -> str:
-    """Pick a stable cover color for a track id."""
-
-    total = sum(key.encode("utf-8", "replace"))
-    return ART_COLORS[total % len(ART_COLORS)]
 
 
 def clean_artist(name: str) -> str:

@@ -26,7 +26,8 @@ Install or update with one command.
 If mpv is missing, tplay still opens and shows how to install it:
   {mpv_install_hint()}
 
-Inside the app: / search, enter play, + - volume, space pause, ? shortcuts.
+Press Ctrl+Enter or click Quick play for the first search match.
+Use / to search, Enter to select, Space to pause and ? for shortcuts.
 """
 
 

@@ -361,7 +361,7 @@ async def test_search_play_volume_and_queue(tmp_path: Path) -> None:
         assert "Opening stream" in str(app.query_one("#track-artist").content) or app.loading or player.loads
 
         app._tick()
-        pause = glyphs.glyph("❚❚", "||")
+        pause = glyphs.glyph("▮ ▮", "| |")
         assert app.query_one("#btn-play").content == pause or str(app.query_one("#btn-play").render()) == pause or pause in str(app.query_one("#btn-play").render())
 
         await pilot.press("+")
@@ -824,7 +824,7 @@ async def test_shortcut_list_sits_at_the_bottom_left(tmp_path: Path) -> None:
 
 
 def _length_text(item: TrackItem) -> str:
-    return str(item.query_one(".length").render()).strip()
+    return item.render().plain.splitlines()[0][-8:].strip()
 
 
 @pytest.mark.asyncio
@@ -965,7 +965,8 @@ async def test_missing_mpv_message_wraps_to_the_terminal(tmp_path: Path, monkeyp
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr("tplay.player.shutil.which", lambda name: name if name == "pacman" else None)
     app = TPlayApp(source=FakeSource(), player=None, config_path=tmp_path / "state.json")
-    async with app.run_test(size=(52, 24)) as pilot:
+    # Compact navigation now gives the error message the whole terminal width.
+    async with app.run_test(size=(32, 24)) as pilot:
         await pilot.pause()
         status = app.query_one("#status")
         command = "sudo pacman -Sy --noconfirm mpv"
@@ -1022,10 +1023,10 @@ async def test_control_boxes_are_ascii_and_clickable(tmp_path: Path) -> None:
         app._on_mpv({"event": "playback-restart"})
         app._tick()
         await pilot.pause()
-        assert glyphs.glyph("❚❚", "||") in str(app.query_one("#btn-play").render())
+        assert glyphs.glyph("▮ ▮", "| |") in str(app.query_one("#btn-play").render())
         assert glyphs.glyph("⇄", "SH") in str(app.query_one("#btn-shuffle").render())
-        assert glyphs.glyph("⏮", "|<") in str(app.query_one("#btn-prev").render())
-        assert glyphs.glyph("⏭", ">|") in str(app.query_one("#btn-next").render())
+        assert glyphs.glyph("┃◀◀", "|<<") in str(app.query_one("#btn-prev").render())
+        assert glyphs.glyph("▶▶┃", ">>|") in str(app.query_one("#btn-next").render())
         assert glyphs.glyph("↻", "RP") in str(app.query_one("#btn-loop").render())
         await pilot.click("#btn-next")
         await _settle(app, pilot)
@@ -1250,3 +1251,278 @@ def test_mpv_streams_a_local_tone_and_changes_volume(tmp_path: Path) -> None:
         assert "eof" in reasons
     finally:
         player.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_quick_play_and_video_link_extract_only_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    targets = []
+
+    class Extractor:
+        def __init__(self, options):
+            assert options["format"].startswith("bestaudio")
+            self.options = options
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+        def extract_info(self, target, download):
+            assert not download
+            targets.append(target)
+            video = {"id": "test", "title": "Local", "url": "https://example.test/audio"}
+            if target.startswith("ytsearch"):
+                assert self.options["extract_flat"] is False
+                return {"entries": [video]}
+            return video
+
+    monkeypatch.setattr("tplay.source.yt_dlp.YoutubeDL", Extractor)
+    monkeypatch.setattr(YouTubeSource, "list_duration", lambda *_: None)
+    for query in ("local tone", "https://youtu.be/test"):
+        player = FakePlayer()
+        app = TPlayApp(source=YouTubeSource(), player=player, config_path=tmp_path / "config")
+        async with app.run_test(size=(52, 24)) as pilot:
+            app.query_one("#search-input").value = query
+            await pilot.press("ctrl+enter" if query == "local tone" else "enter")
+            await _settle(app, pilot)
+            assert player.loads == ["https://example.test/audio"]
+            assert len(app.queue) == 1
+            assert app.query_one("#btn-next").region.right <= 52
+    assert targets == ["ytsearch1:local tone", "https://youtu.be/test"]
+
+
+@pytest.mark.asyncio
+async def test_prepared_results_queue_and_replay_reuse_streams(tmp_path: Path) -> None:
+    source = FakeSource()
+    player = FakePlayer()
+    app = _app(tmp_path, source, player)
+    async with app.run_test() as pilot:
+        await _search(pilot, app, "tone")
+        await app.workers.wait_for_complete()
+        assert set(source.resolved) == {track.video_id for track in SAMPLE[:2]}
+        assert not player.loads
+        await pilot.press("enter")
+        await _settle(app, pilot)
+        assert sorted(source.resolved) == sorted(track.video_id for track in SAMPLE)
+        rows = list(app.query("#queue-list TrackItem"))
+        app.action_next_track()
+        assert player.loads[-1].endswith(SAMPLE[1].video_id)
+        await _settle(app, pilot)
+        assert list(app.query("#queue-list TrackItem")) == rows
+        app.action_previous_track()
+        assert player.loads[-1].endswith(SAMPLE[0].video_id)
+        assert sorted(source.resolved) == sorted(track.video_id for track in SAMPLE)
+        await pilot.click("#quick-play")
+        await _settle(app, pilot)
+        assert source.queries == ["tone"]
+        assert app.queue == SAMPLE[:1]
+        assert app.query_one("#view-now").has_class("visible")
+
+
+@pytest.mark.asyncio
+async def test_play_claims_inflight_lookup_and_skip_wins(tmp_path: Path) -> None:
+    import asyncio
+    from threading import Event
+
+    started, release = Event(), Event()
+
+    class SlowSource(FakeSource):
+        def resolve(self, track):
+            if track == SAMPLE[0]:
+                started.set()
+                release.wait(5)
+            return super().resolve(track)
+
+    source = SlowSource()
+    player = FakePlayer()
+    app = _app(tmp_path, source, player)
+    async with app.run_test() as pilot:
+        app._prefetch(SAMPLE[0])
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            app.play_at(SAMPLE, 0)
+            app.action_next_track()
+            await pilot.pause()
+        finally:
+            release.set()
+        await _settle(app, pilot)
+        assert source.resolved.count(SAMPLE[0].video_id) == 1
+        assert player.loads == [f"https://example.test/{SAMPLE[1].video_id}"]
+
+
+@pytest.mark.asyncio
+async def test_stale_prepared_url_retries_same_song_once(tmp_path: Path) -> None:
+    source = FakeSource()
+    player = FakePlayer()
+    app = _app(tmp_path, source, player)
+    async with app.run_test() as pilot:
+        app._streams.put(SAMPLE[0], Stream("https://example.test/old", {}))
+        app.play_at(SAMPLE[:1], 0)
+        assert player.loads == ["https://example.test/old"]
+        for entry in (1, 2):
+            app._on_mpv({"event": "start-file", "playlist_entry_id": entry})
+            app._on_mpv({"event": "end-file", "playlist_entry_id": entry, "reason": "error"})
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+        assert source.resolved == [SAMPLE[0].video_id]
+        assert len(player.loads) == 2
+        assert player.loads[-1].endswith(SAMPLE[0].video_id)
+
+
+def test_stream_cache_honors_host_expiry_and_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tplay.streams import StreamCache
+
+    now = 1000
+    monkeypatch.setattr("tplay.streams.time", lambda: now)
+    monkeypatch.setattr("tplay.streams.monotonic", lambda: now)
+    cache = StreamCache()
+    stream = Stream("https://example.test/audio?expire=1100", {})
+    cache.put(SAMPLE[0], stream)
+    assert cache.get(SAMPLE[0]) == stream
+    now += 41
+    assert cache.get(SAMPLE[0]) is None
+    stream = Stream("https://example.test/audio", {})
+    tracks = [Track(str(i), "Song", "Artist", None) for i in range(25)]
+    for track in tracks:
+        cache.put(track, stream)
+    assert cache.get(tracks[0]) is None
+    assert cache.get(tracks[1]) == stream
+    now += 901
+    assert cache.get(tracks[-1]) is None
+
+
+@pytest.mark.asyncio
+async def test_live_results_keep_focus_and_prepare_two_tracks(tmp_path: Path) -> None:
+    source = FakeSource()
+    app = _app(tmp_path, source)
+    async with app.run_test() as pilot:
+        field = app.query_one("#search-input")
+        field.value = "test"
+        await pilot.pause(0.55)
+        await app.workers.wait_for_complete()
+        assert field.has_focus
+        assert app.results == SAMPLE
+        assert not app.player.loads
+        assert sorted(source.resolved) == sorted(track.video_id for track in SAMPLE[:2])
+        await pilot.press("ctrl+enter")
+        await _settle(app, pilot)
+        assert source.queries == ["test"]
+        assert app.player.loads == [f"https://example.test/{SAMPLE[0].video_id}"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wait_for_preview", [False, True])
+async def test_quick_play_wins_race_with_live_search(tmp_path: Path, wait_for_preview: bool) -> None:
+    import asyncio
+    from threading import Event
+
+    started, release = Event(), Event()
+
+    class SlowSearch(FakeSource):
+        def search(self, query, limit=15):
+            started.set()
+            release.wait(5)
+            return super().search(query, limit)
+
+    source = SlowSearch()
+    app = _app(tmp_path, source)
+    async with app.run_test() as pilot:
+        field = app.query_one("#search-input")
+        field.value = "demo"
+        try:
+            if wait_for_preview:
+                assert await asyncio.to_thread(started.wait, 2)
+            app.action_quick_play()
+            await pilot.pause(0.45)
+        finally:
+            release.set()
+        await _settle(app, pilot)
+        assert app.queue == SAMPLE[:1]
+        assert app.player.loads == [f"https://example.test/{SAMPLE[0].video_id}"]
+        app.action_focus_search()
+        app.action_quick_play()
+        await _settle(app, pilot)
+        assert source.queries == ["demo"]
+        assert len(app.player.loads) == 2
+
+
+@pytest.mark.asyncio
+async def test_preview_does_not_submit_links_or_disabled_searches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for live, query in [("1", "https://youtu.be/test"), ("0", "ordinary query")]:
+        monkeypatch.setenv("TPLAY_LIVE_SEARCH", live)
+        source = FakeSource()
+        app = _app(tmp_path, source)
+        async with app.run_test() as pilot:
+            app.query_one("#search-input").value = query
+            await pilot.pause(0.5)
+            assert not source.queries and not source.links
+            assert not app.player.loads
+
+
+@pytest.mark.asyncio
+async def test_hover_prepares_without_playing(tmp_path: Path) -> None:
+    source = FakeSource()
+    app = _app(tmp_path, source)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        row = list(app.query("#recommendations TrackItem"))[1]
+        await pilot.hover(row)
+        await pilot.pause(0.25)
+        await app.workers.wait_for_complete()
+        assert app._streams.get(row.track)
+        assert not app.player.loads
+
+
+def test_direct_audio_falls_back_for_manifest_only_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    import yt_dlp
+
+    calls = []
+
+    class Extractor:
+        def __init__(self, options):
+            self.options = options
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+        def extract_info(self, target, download):
+            assert not download
+            calls.append(self.options)
+            if "extractor_args" in self.options:
+                raise yt_dlp.utils.DownloadError("no direct format")
+            return {"id": "video", "url": "https://example.test/playlist.m3u8"}
+
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", Extractor)
+    assert YouTubeSource().resolve(SAMPLE[0]).url.endswith("playlist.m3u8")
+    assert len(calls) == 2
+    assert calls[0]["extractor_args"]["youtube"]["skip"] == ["dash", "hls"]
+    assert "extractor_args" not in calls[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("width", [52, 80, 110])
+async def test_slim_controls_keep_full_play_target(tmp_path: Path, width: int) -> None:
+    app = _app(tmp_path)
+    async with app.run_test(size=(width, 24)) as pilot:
+        await pilot.pause()
+        assert not list(app.query("#mini-art, #big-art"))
+        button = app.query_one("#btn-play")
+        assert button.region.height == 3
+        assert button.render().cell_len == 7
+        assert len(_visible_lines(button)) == 1
+        left, right = app.query_one("#btn-prev"), app.query_one("#btn-next")
+        assert left.region.right <= button.region.x
+        assert button.region.right <= right.region.x
+        assert right.region.right <= app.query_one("#volume-box").region.x
+        app.play_at(SAMPLE, 0)
+        await _settle(app, pilot)
+        await pilot.click("#btn-play", offset=(3, 2))
+        assert app.player.paused

@@ -40,10 +40,27 @@ Quit with `ctrl+c`.
 
 ## Use
 
+Type a song or artist and press **Ctrl+Enter** or click **Quick play** to play
+the first match as a single-track queue. If your terminal sends Enter for
+both keys, use the clickable control. Regular Enter still lists matches.
+Pasted links keep their normal queue behavior.
+
+Live search sends ordinary search text to YouTube after you pause typing
+for 350 ms, starting at three characters. You can keep typing while results
+appear. Links wait for Enter. To search only on submission, launch with
+`TPLAY_LIVE_SEARCH=0 tplay`.
+
+tplay prepares stream URLs for the first two matches, songs you hover over
+or highlight, and the next two queued tracks. It keeps up to 24 URLs in
+memory for up to 15 minutes. Audio only streams when you play a track.
+Opening a new song still depends on YouTube and your connection.
+
 | Key | Action |
 | --- | --- |
 | `/` | focus search |
-| enter | play the highlighted song |
+| enter | search or play the highlighted song |
+| ctrl+enter | quick play the first match |
+| down | move from search to the list |
 | paste a link | queue a YouTube or Spotify playlist or video |
 | `a` | add the highlighted song to the queue |
 | space | play or pause |

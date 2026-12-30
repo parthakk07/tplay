@@ -11,7 +11,6 @@ from rich.style import Style
 from rich.text import Text
 from textual.app import ComposeResult, RenderResult
 from textual.containers import Horizontal, Vertical
-from textual.css.query import NoMatches
 from textual.events import Click, Key, MouseScrollDown, MouseScrollUp
 from textual.message import Message
 from textual.reactive import reactive
@@ -182,7 +181,9 @@ HELP_TEXT = """\
 Keyboard                                          esc closes
 
   /              focus search
-  enter          play the highlighted song
+  enter          search or play the highlighted song
+  ctrl+enter     play the first search match
+  down           move from search to the list
   paste a link   queue a YouTube or Spotify playlist
   a              add the highlighted song to the queue
   space          play or pause
@@ -220,6 +221,14 @@ class ActionLabel(Static):
             callback()
 
 
+class PlayButton(ActionLabel):
+    """A one-line control with a three-row mouse target."""
+
+    def render(self) -> Text:
+        mint = "#99ffcd" if self.is_mouse_over else "#55e6ad"
+        return Text(str(self.content).center(7), style=f"bold #081923 on {mint}")
+
+
 class TrackItem(ListItem):
     """One row in the search results or the queue."""
 
@@ -229,26 +238,40 @@ class TrackItem(ListItem):
         self.number = number
         self._playing = playing
 
-    def compose(self) -> ComposeResult:
-        mark = glyphs.glyph("▶", ">") if self._playing else f"{self.number:>2}"
-        yield Static(mark, classes="marker", markup=False)
-        with Vertical(classes="track-text"):
-            yield Static(self.track.title, classes="title", markup=False)
-            yield Static(self.track.artist, classes="artist", markup=False)
-        yield Static(self.track.duration_text, classes="length", markup=False)
+    class Hovered(Message):
+        def __init__(self, item: TrackItem) -> None:
+            super().__init__()
+            self.item = item
+
+    def on_enter(self) -> None:
+        self.post_message(self.Hovered(self))
+
+    def render(self) -> Text:
+        # One renderable per song keeps long playlists cheap to mount.
+        width = self.size.width
+        mark = glyphs.glyph("▶", ">") if self._playing else str(self.number)
+        color = "#55e6ad" if self._playing else "#edf5ff"
+        marker = f"{mark:^5}" if width >= 38 else f"{mark:>2} "
+        length = self.track.duration_text.rjust(8)
+        title_width = max(1, width - len(marker + length))
+        title = Text(self.track.title, style=f"bold {color}")
+        title.truncate(title_width, overflow="ellipsis", pad=True)
+        artist = Text(self.track.artist, style="#98abc3")
+        artist.truncate(title_width + len(length), overflow="ellipsis")
+        row = Text(no_wrap=True)
+        row.append(marker, style=color if self._playing else "#89a1ba")
+        row.append(title)
+        row.append(length, style="#98abc3")
+        row.append("\n" + " " * len(marker))
+        row.append(artist)
+        return row
 
     def set_playing(self, playing: bool) -> None:
-        changed = playing != self._playing
+        if self._playing == playing:
+            return
         self._playing = playing
         self.set_class(playing, "playing")
-        if not changed:
-            return
-        # The row can be asked to repaint while its children are still mounting.
-        try:
-            marker = self.query_one(".marker", Static)
-        except NoMatches:
-            return
-        marker.update(glyphs.glyph("▶", ">") if playing else f"{self.number:>2}")
+        self.refresh()
 
     def set_duration(self, seconds: int) -> None:
         """Fill a length that was unknown when the row was built."""
@@ -256,10 +279,7 @@ class TrackItem(ListItem):
         if self.track.duration or seconds <= 0:
             return
         self.track = replace(self.track, duration=seconds)
-        try:
-            self.query_one(".length", Static).update(self.track.duration_text)
-        except NoMatches:
-            return
+        self.refresh()
 
 
 class SeekBar(Static):
@@ -277,13 +297,13 @@ class SeekBar(Static):
         width = max(1, self.size.width)
         bar = glyphs.glyph("━", "-")
         if not self.active:
-            return Text(bar * width, style="#3e3e3e")
+            return Text(bar * width, style="#364359")
         pos = round(min(1.0, max(0.0, self.fraction)) * (width - 1))
         pos = min(width - 1, max(0, pos))
         text = Text()
-        text.append(bar * pos, style="#1db954")
+        text.append(bar * pos, style="#55e6ad")
         text.append(glyphs.glyph("●", "o"), style="#ffffff")
-        text.append(bar * (width - pos - 1), style="#535353")
+        text.append(bar * (width - pos - 1), style="#445267")
         return text
 
     def on_click(self, event: Click) -> None:
@@ -310,10 +330,10 @@ class VolumeBar(Static):
         amount = 0 if self.muted else max(0, min(100, int(self.level)))
         filled = round(amount / 100 * width)
         filled = min(width, max(0, filled))
-        color = "#4d4d4d" if self.muted else "#1db954"
+        color = "#4d4d4d" if self.muted else "#55e6ad"
         text = Text()
         text.append(glyphs.glyph("█", "#") * filled, style=color)
-        text.append(glyphs.glyph("░", ".") * (width - filled), style="#3e3e3e")
+        text.append(glyphs.glyph("░", ".") * (width - filled), style="#364359")
         return text
 
     def on_click(self, event: Click) -> None:
@@ -345,14 +365,15 @@ class Sidebar(Vertical):
         super().__init__(id="sidebar")
 
     def compose(self) -> ComposeResult:
-        note = glyphs.glyph("♫", "*")
-        dot = glyphs.glyph("·", ".")
-        yield Static(f"[#1db954]{note}[/]  [#ffffff]tplay[/]", id="logo")
-        yield Static(f"stream only  {dot}  no files", id="tagline", markup=False)
-        yield ActionLabel(f"1   {glyphs.glyph('⌕', '/')}   Search", "show_search", id="nav-search", classes="nav active")
-        yield ActionLabel(f"2   {glyphs.glyph('≡', '=')}   Queue", "show_queue", id="nav-queue", classes="nav")
-        yield ActionLabel(f"3   {glyphs.glyph('♪', 'N')}   Now playing", "show_now", id="nav-now", classes="nav")
-        yield Static(SIDEBAR_KEYS, id="sidebar-keys", markup=False)
+        mark = glyphs.glyph("╱╱╱", "///")
+        yield Static(f"[#55e6ad]{mark}[/]  tplay", id="logo")
+        yield Static("LIBRARY", id="tagline", markup=False)
+        yield ActionLabel("1  Search", "show_search", id="nav-search", classes="nav active")
+        yield ActionLabel("2  Queue", "show_queue", id="nav-queue", classes="nav")
+        yield ActionLabel("3  Now playing", "show_now", id="nav-now", classes="nav")
+        keys = Text(SIDEBAR_KEYS)
+        keys.highlight_regex(r"(?m)(?:^|  +)(\S+(?: -| 2 3)?)", style="bold #a1c6cf")
+        yield Static(keys, id="sidebar-keys")
 
 
 class SearchView(Vertical):
@@ -360,14 +381,16 @@ class SearchView(Vertical):
         super().__init__(id="view-search", classes="view visible")
 
     def compose(self) -> ComposeResult:
-        yield Static("Search", classes="page-title", markup=False)
+        with Horizontal(id="search-header"):
+            yield Static("Search", classes="page-title", markup=False)
+            yield ActionLabel("Ctrl+Enter  Quick play", "quick_play", id="quick-play")
         yield Input(
-            placeholder="Song, artist, or a YouTube or Spotify playlist link",
+            placeholder="Song, artist, YouTube or Spotify link",
             id="search-input",
             select_on_focus=False,
         )
         yield Static("", id="status", markup=False)
-        yield Static("Recommended", id="recommend-label", classes="show", markup=False)
+        yield Static("RECOMMENDED", id="recommend-label", markup=False)
         yield SmoothList(id="recommendations", classes="show")
         yield SmoothList(id="results")
 
@@ -378,10 +401,10 @@ class QueueView(Vertical):
 
     def compose(self) -> ComposeResult:
         yield Static("Queue", classes="page-title", markup=False)
-        yield Static("Paste a YouTube or Spotify playlist link in Search.", id="queue-hint", markup=False)
+        yield Static("No tracks queued", id="queue-hint", markup=False)
         yield SmoothList(id="queue-list")
         yield Static(
-            "The queue is empty.\n\nPlay a search result, press a on a song,\nor paste a YouTube or Spotify playlist link in Search.",
+            "Your queue is empty\n\nPress / to search, then a to add a song.",
             id="empty-queue",
             classes="show",
             markup=False,
@@ -395,15 +418,9 @@ class NowView(Vertical):
     def compose(self) -> ComposeResult:
         yield Static("Now playing", classes="page-title", markup=False)
         with SmoothPane(id="now-body"):
-            with Horizontal(id="art-row"):
-                yield Static(glyphs.glyph("♫", "*"), id="big-art", markup=False)
             yield Static("Nothing playing", id="now-title", markup=False)
             yield Static("Search for a song and press enter", id="now-artist", markup=False)
-            yield Static(
-                f"Streaming from YouTube  {glyphs.glyph('·', '.')}  nothing is saved",
-                id="now-note",
-                markup=False,
-            )
+            yield Static("Ready", id="now-note", markup=False)
             yield Static("Up next", id="up-next-label", markup=False)
             yield Static("", id="up-next", markup=False)
 
@@ -419,11 +436,12 @@ class PlayerBar(Vertical):
                 yield Static("Search for a song to start", id="track-artist", markup=False)
             with Horizontal(id="transport"):
                 yield ActionLabel(glyphs.glyph("⇄", "SH"), "toggle_shuffle", id="btn-shuffle", classes="transport-btn")
-                yield ActionLabel(glyphs.glyph("⏮", "|<"), "previous_track", id="btn-prev", classes="transport-btn")
-                yield ActionLabel(glyphs.glyph("▶", ">"), "toggle_pause", id="btn-play", classes="transport-btn play")
-                yield ActionLabel(glyphs.glyph("⏭", ">|"), "next_track", id="btn-next", classes="transport-btn")
+                yield ActionLabel(glyphs.glyph("┃◀◀", "|<<"), "previous_track", id="btn-prev", classes="transport-btn")
+                yield PlayButton(glyphs.glyph("▶", ">"), "toggle_pause", id="btn-play", classes="transport-btn play")
+                yield ActionLabel(glyphs.glyph("▶▶┃", ">>|"), "next_track", id="btn-next", classes="transport-btn")
                 yield ActionLabel(glyphs.glyph("↻", "RP"), "toggle_loop", id="btn-loop", classes="transport-btn")
-            yield VolumeBox(id="volume-box")
+            with Horizontal(id="player-right"):
+                yield VolumeBox(id="volume-box")
         with Horizontal(id="player-bottom"):
             yield Static("0:00", id="time-pos", markup=False)
             yield SeekBar(id="seek-bar")

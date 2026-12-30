@@ -12,7 +12,9 @@ from urllib.request import Request, urlopen
 import yt_dlp
 
 from tplay.models import Stream, Track, clean_artist, one_line
+from tplay.streams import StreamCache
 
+_AUDIO_FORMAT = "bestaudio[acodec!=none]/bestaudio/best"
 SEARCH_LIMIT = 15
 PLAYLIST_LIMIT = 100
 # The public Spotify embed page lists at most this many songs.
@@ -64,6 +66,30 @@ def _base_options() -> dict[str, Any]:
         "extractor_retries": 2,
         "skip_download": True,
     }
+
+
+def _extract(target: str, options: dict[str, Any]) -> dict[str, Any] | None:
+    """Try direct audio first, keeping normal extraction for manifest-only videos."""
+    fast = {
+        **options,
+        "extractor_retries": 0,
+        "extractor_args": {
+            "youtubetab": {"skip": ["webpage"]},
+            "youtube": {"skip": ["dash", "hls"], "player_skip": ["initial_data"]},
+        },
+    }
+    if "format" in options:
+        fast["format"] = "bestaudio[protocol=https]"
+        fast["ignoreerrors"] = False
+    try:
+        with yt_dlp.YoutubeDL(fast) as ydl:
+            info = ydl.extract_info(target, download=False)
+        if info and ("format" not in options or _first_video(info) is not None):
+            return info
+    except yt_dlp.utils.DownloadError:
+        pass
+    with yt_dlp.YoutubeDL(options) as ydl:
+        return ydl.extract_info(target, download=False)
 
 
 def _clock_seconds(value: str) -> int | None:
@@ -361,6 +387,9 @@ def normalize_link(text: str) -> str:
 class YouTubeSource:
     """YouTube search and audio-stream resolution via yt-dlp. download stays off."""
 
+    def __init__(self) -> None:
+        self.streams = StreamCache()
+
     def search(self, query: str, limit: int = SEARCH_LIMIT) -> list[Track]:
         query = " ".join(query.split())
         if not query:
@@ -374,12 +403,26 @@ class YouTubeSource:
                 "noplaylist": True,
             }
         )
+        # Quick play can search and select the audio in one yt-dlp session.
+        # Keep normal result lists flat so we don't resolve every row.
+        if limit == 1:
+            options.update(extract_flat=False, format=_AUDIO_FORMAT, ignoreerrors=False)
         try:
-            with yt_dlp.YoutubeDL(options) as ydl:
-                info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
+            info = _extract(f"ytsearch{limit}:{query}", options)
         except Exception as exc:
             raise SourceError(str(exc) or "Search failed") from exc
-        return tracks_from_info(info, limit)
+        tracks = tracks_from_info(info, limit)
+        if limit == 1 and tracks:
+            self._remember_stream(tracks[0], _first_video(info))
+        return tracks
+
+    def _remember_stream(self, track: Track, info: dict[str, Any] | None) -> None:
+        """Reuse the selected format from a fully extracted video."""
+        if not info or info.get("is_live") or info.get("_type", "video") != "video":
+            return
+        stream_url, headers = _audio_url(info)
+        if stream_url:
+            self.streams.put(track, Stream(stream_url, headers))
 
     def collect(self, url: str, kind: str, limit: int = PLAYLIST_LIMIT) -> tuple[str, list[Track], int | None]:
         """Read a video or playlist link. Returns title, tracks, and the full count."""
@@ -396,9 +439,14 @@ class YouTubeSource:
                 "playlistend": limit,
             }
         )
+        if kind == "video":
+            options["format"] = _AUDIO_FORMAT
         try:
-            with yt_dlp.YoutubeDL(options) as ydl:
-                info = ydl.extract_info(normalize_link(url), download=False)
+            if kind == "video":
+                info = _extract(normalize_link(url), options)
+            else:
+                with yt_dlp.YoutubeDL(options) as ydl:
+                    info = ydl.extract_info(normalize_link(url), download=False)
         except Exception as exc:
             raise SourceError(str(exc) or "Could not open that link") from exc
         if not isinstance(info, dict):
@@ -407,6 +455,8 @@ class YouTubeSource:
         if not tracks:
             raise SourceError("That link has no playable songs")
         title = one_line(info.get("title"), "Playlist" if kind == "playlist" else tracks[0].title)
+        if kind == "video" and "entries" not in info:
+            self._remember_stream(tracks[0], info)
         total = info.get("playlist_count")
         try:
             total_count = int(total) if total is not None else None
@@ -453,7 +503,7 @@ class YouTubeSource:
         options = _base_options()
         options.update(
             {
-                "format": "bestaudio[acodec!=none]/bestaudio/best",
+                "format": _AUDIO_FORMAT,
                 "noplaylist": True,
             }
         )
@@ -465,8 +515,7 @@ class YouTubeSource:
                 raise SourceError("Could not open that track")
             target = f"ytsearch1:{query}"
         try:
-            with yt_dlp.YoutubeDL(options) as ydl:
-                info = ydl.extract_info(target, download=False)
+            info = _extract(target, options)
         except Exception as exc:
             raise SourceError(str(exc) or "Could not open that track") from exc
         info = _first_video(info)

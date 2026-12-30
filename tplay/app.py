@@ -13,12 +13,14 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.css.query import NoMatches
+from textual.timer import Timer
 from textual.widgets import Input, ListView, Static
 
 from tplay import glyphs
-from tplay.models import Stream, Track, art_color, format_duration, short_error
+from tplay.models import Stream, Track, format_duration, short_error
 from tplay.player import DeadPlayer, MpvPlayer, PlaybackSnapshot
 from tplay.source import YouTubeSource, classify_query
+from tplay.streams import StreamCache, stream_key
 from tplay.widgets import (
     HelpScreen,
     NowView,
@@ -67,132 +69,106 @@ class TPlayApp(App[None]):
     ENABLE_COMMAND_PALETTE = False
     NOTIFICATION_TIMEOUT = 3
 
+    HORIZONTAL_BREAKPOINTS = [(0, "tiny"), (48, "compact"), (76, "desktop"), (105, "wide")]
+    VERTICAL_BREAKPOINTS = [(0, "short"), (27, "regular"), (40, "tall")]
+
     CSS = """
+    $canvas: #0e1521;
+    $panel: #141f2f;
+    $mint: #55e6ad;
+    $muted: #98abc3;
+    $ink: #edf5ff;
     Screen {
         layout: vertical;
-        background: #121212;
-        color: #ffffff;
+        background: $canvas;
+        color: $ink;
     }
-    #body {
-        height: 1fr;
-        width: 100%;
-        background: #121212;
-    }
+    #body, #main { height: 1fr; width: 1fr; }
     #sidebar {
         width: 28;
         height: 100%;
-        background: #000000;
-        padding: 1 0 0 0;
+        background: #0a101a;
+        padding-top: 1;
     }
     #logo {
-        height: 1;
+        height: 2;
         padding: 0 2;
         text-style: bold;
-        content-align: left middle;
     }
     #tagline {
-        height: 1;
+        height: 2;
+        margin-top: 1;
         padding: 0 2;
-        color: #6a6a6a;
+        color: $muted;
+        text-style: bold;
     }
     .nav {
         height: 3;
         width: 100%;
-        padding: 0 1 0 1;
-        color: #b3b3b3;
-        background: #000000;
+        padding: 0 1;
+        color: $muted;
         content-align: left middle;
-        border-left: tall #000000;
+        border-left: tall transparent;
     }
     .nav.active {
-        color: #ffffff;
+        color: $mint;
         text-style: bold;
-        border-left: tall #1db954;
+        border-left: tall $mint;
+        background: #123331;
     }
-    .nav:hover {
-        color: #ffffff;
-        background: #121212;
-    }
+    .nav:hover { color: $ink; background: #1d3041; }
     #sidebar-keys {
         height: 1fr;
-        margin: 1 0 0 0;
         padding: 0 1 1 2;
         content-align: left bottom;
-        color: #8a8a8a;
+        color: #899eb6;
         overflow-y: auto;
-        scrollbar-color: #6a6a6a;
-        scrollbar-color-hover: #b3b3b3;
-        scrollbar-color-active: #ffffff;
-        scrollbar-background: #000000;
-        scrollbar-background-hover: #000000;
-        scrollbar-background-active: #000000;
-        scrollbar-size-vertical: 1;
-        scrollbar-size-horizontal: 0;
-    }
-    #main {
-        width: 1fr;
-        height: 100%;
-        background: #121212;
     }
     .view {
         display: none;
         height: 1fr;
         padding: 1 2 0 2;
-        background: #121212;
     }
-    .view.visible {
-        display: block;
-    }
+    .view.visible { display: block; }
+    #search-header { height: 1; }
     .page-title {
         height: 1;
-        color: #ffffff;
+        width: 1fr;
         text-style: bold;
     }
+    #quick-play {
+        width: auto;
+        height: 1;
+        color: $mint;
+        text-style: bold;
+    }
+    #quick-play:hover { color: $ink; text-style: underline; }
     #search-input {
         margin: 1 0;
         height: 3;
-        border: round #333333;
-        background: #242424;
-        color: #ffffff;
+        border: round #384962;
+        background: $panel;
+        color: $ink;
         padding: 0 1;
     }
-    #search-input:focus {
-        border: round #ffffff;
-        background: #2a2a2a;
-    }
-    #search-input .input--placeholder {
-        color: #8a8a8a;
-    }
-    #search-input .input--cursor {
-        background: #1db954;
-        color: #000000;
-    }
+    #search-input:focus { border: round $mint; background: #142633; }
+    #search-input .input--placeholder { color: $muted; }
+    #search-input .input--cursor { background: $mint; color: $canvas; }
     #status {
         height: auto;
-        min-height: 1;
         max-height: 8;
-        color: #b3b3b3;
+        color: $muted;
         text-wrap: wrap;
         text-overflow: fold;
     }
-    #status.error {
-        color: #ff6b6b;
-    }
-    #queue-hint {
+    #status.error { color: #ff948e; }
+    #queue-hint, #recommend-label {
         height: 1;
-        color: #6a6a6a;
-        margin: 1 0 0 0;
-    }
-    #recommend-label {
-        display: none;
-        height: 1;
-        margin: 1 0 0 0;
-        color: #ffffff;
+        margin-bottom: 1;
+        color: $mint;
         text-style: bold;
     }
-    #recommend-label.show {
-        display: block;
-    }
+    #queue-hint { margin-top: 1; }
     #results, #queue-list, #recommendations, #empty-queue {
         display: none;
         height: 1fr;
@@ -200,259 +176,156 @@ class TPlayApp(App[None]):
     #results.show, #queue-list.show, #recommendations.show, #empty-queue.show {
         display: block;
     }
-    #empty-queue {
-        color: #b3b3b3;
-        content-align: center middle;
-        text-align: center;
-    }
-    ListView {
-        background: #121212;
-        border: none;
-        padding: 0;
-        scrollbar-color: #6a6a6a;
-        scrollbar-color-hover: #b3b3b3;
-        scrollbar-color-active: #ffffff;
-        scrollbar-background: #121212;
-        scrollbar-background-hover: #121212;
-        scrollbar-background-active: #121212;
+    #empty-queue { color: $muted; content-align: center middle; text-align: center; }
+    ListView, #sidebar-keys, #now-body {
+        scrollbar-color: #57718e;
+        scrollbar-color-hover: $mint;
+        scrollbar-color-active: $ink;
+        scrollbar-background: transparent;
+        scrollbar-background-hover: transparent;
+        scrollbar-background-active: transparent;
         scrollbar-size-vertical: 1;
         scrollbar-size-horizontal: 0;
     }
-    ListView:focus {
-        background-tint: transparent !important;
-    }
+    ListView { background: $canvas; border: none; padding: 0; }
+    ListView:focus { background-tint: transparent !important; }
     ListView > TrackItem {
         layout: horizontal;
         height: 2;
-        padding: 0 1;
-        background: #121212;
+        padding: 0 1 0 0;
+        background: $canvas;
         overflow: hidden hidden;
+        border-left: tall transparent;
     }
-    ListView > TrackItem .marker {
-        width: 4;
-        height: 2;
-        content-align: center middle;
-        color: #6a6a6a;
-    }
-    ListView > TrackItem .track-text {
-        width: 1fr;
-        height: 2;
-        padding: 0 1;
-    }
-    ListView > TrackItem .title {
+    #now-title, #now-artist, #track-title, #track-artist {
         height: 1;
-        color: #ffffff;
+        text-wrap: nowrap;
         text-overflow: ellipsis;
     }
-    ListView > TrackItem .artist {
-        height: 1;
-        color: #b3b3b3;
-        text-overflow: ellipsis;
-    }
-    ListView > TrackItem .length {
-        width: 8;
-        height: 2;
-        content-align: right middle;
-        color: #b3b3b3;
-    }
-    ListView > TrackItem.-hovered {
-        background: #1a1a1a;
-    }
-    ListView > TrackItem.-highlight,
-    ListView:focus > TrackItem.-highlight {
-        background: #282828 !important;
-        color: #ffffff !important;
+    #now-title, #track-title { color: $ink; text-style: bold; }
+    #now-artist, #track-artist { color: $muted; }
+    ListView > TrackItem.-hovered { background: #182435; }
+    ListView > TrackItem.-highlight, ListView:focus > TrackItem.-highlight {
+        background: #203449 !important;
+        border-left: tall #70bfff;
+        color: $ink !important;
         text-style: none !important;
     }
-    ListView > TrackItem.playing .title,
-    ListView > TrackItem.playing .marker {
-        color: #1db954;
-    }
+    ListView > TrackItem.playing { border-left: tall $mint; }
     #now-body {
         height: 1fr;
         overflow-x: hidden;
         overflow-y: auto;
-        scrollbar-color: #6a6a6a;
-        scrollbar-color-hover: #b3b3b3;
-        scrollbar-color-active: #ffffff;
-        scrollbar-background: #121212;
-        scrollbar-background-hover: #121212;
-        scrollbar-background-active: #121212;
-        scrollbar-size-vertical: 1;
-        scrollbar-size-horizontal: 0;
-    }
-    #art-row {
-        height: 8;
         align: center middle;
     }
-    #big-art {
-        width: 16;
-        height: 8;
-        content-align: center middle;
-        text-style: bold;
-        background: #282828;
-        color: #ffffff;
-    }
-    #now-title {
+    #now-title, #now-artist, #now-note, #up-next-label, #up-next {
         width: 100%;
         height: 1;
         text-align: center;
-        text-style: bold;
-        color: #ffffff;
-        text-overflow: ellipsis;
     }
-    #now-artist {
-        width: 100%;
-        height: 1;
-        text-align: center;
-        color: #b3b3b3;
-        text-overflow: ellipsis;
-    }
-    #now-note {
-        width: 100%;
-        height: 1;
-        margin: 1 0 0 0;
-        text-align: center;
-        color: #6a6a6a;
-    }
-    #up-next-label {
-        width: 100%;
-        height: 1;
-        margin: 1 0 0 0;
-        text-align: center;
-        text-style: bold;
-        color: #ffffff;
-    }
-    #up-next {
-        width: 100%;
-        height: auto;
-        max-height: 4;
-        text-align: center;
-        color: #b3b3b3;
-    }
+    #now-note { margin-top: 1; color: $mint; }
+    #up-next-label { margin: 2 0 1 0; text-style: bold; }
+    #up-next { height: auto; max-height: 3; color: $muted; text-wrap: nowrap; text-overflow: ellipsis; }
     #player {
-        height: 6;
+        height: 5;
         width: 100%;
-        background: #181818;
-        border-top: solid #282828;
+        background: $panel;
+        border-top: solid #2a394e;
         padding: 0 1;
         overflow: hidden hidden;
     }
-    #player-top {
-        height: 4;
-    }
-    #player-bottom {
-        height: 1;
-    }
-    #player-meta {
-        width: 1fr;
-        height: 4;
-        padding: 1 1 0 1;
-    }
-    #track-title {
-        height: 1;
-        color: #ffffff;
-        text-style: bold;
-        text-overflow: ellipsis;
-    }
-    #track-artist {
-        height: 1;
-        color: #b3b3b3;
-        text-overflow: ellipsis;
-    }
-    #transport {
-        width: 24;
-        height: 4;
-        align: center middle;
-    }
-    .transport-btn {
+    #player-top { height: 3; align: center middle; }
+    #player-bottom { height: 1; }
+    #player-meta { width: 1fr; height: 2; padding: 0 1; }
+    #transport { width: 27; height: 3; align: center middle; }
+    .wide #transport { width: 31; }
+    .wide #btn-prev, .wide #btn-next { width: 7; }
+    .compact #transport, .tiny #transport { width: 25; }
+    .compact #btn-shuffle, .compact #btn-loop,
+    .tiny #btn-shuffle, .tiny #btn-loop { width: 4; }
+    .transport-btn, .vol-btn {
         width: 5;
         height: 3;
         content-align: center middle;
-        color: #ffffff;
+        color: $ink;
         background: transparent;
     }
-    .transport-btn:hover {
-        color: #1db954;
-    }
-    #btn-play {
-        background: #ffffff;
-        color: #000000;
-        text-style: bold;
-    }
-    #btn-play:hover {
-        background: #1ed760;
-        color: #000000;
-    }
-    .transport-btn.dim {
-        color: #4d4d4d;
-    }
-    #btn-shuffle, #btn-loop {
-        width: 4;
-        color: #6a6a6a;
-        background: transparent;
-    }
+    .transport-btn:hover, .vol-btn:hover { color: $mint; }
+    .transport-btn { text-style: bold; }
+    #btn-play { width: 7; }
+    #btn-play:hover { color: #99ffcd; }
+    .transport-btn.dim { color: #627792; }
+    #btn-shuffle, #btn-loop { height: 1; margin-top: 1; color: #c0cfe1; }
     #btn-shuffle.on, #btn-loop.on {
         background: #1db954;
-        color: #000000;
+        color: #061a10;
         text-style: bold;
     }
-    #btn-shuffle.on:hover, #btn-loop.on:hover {
-        background: #1ed760;
-        color: #000000;
-    }
-    #volume-box {
-        width: 22;
-        height: 4;
-        align: right middle;
-    }
-    .vol-btn {
-        width: 3;
-        height: 3;
-        content-align: center middle;
-        color: #b3b3b3;
-        background: transparent;
-    }
-    .vol-btn:hover {
-        color: #ffffff;
-    }
-    #volume-bar {
-        width: 10;
-        height: 1;
-    }
-    #volume-readout {
-        width: 4;
-        height: 1;
-        content-align: right middle;
-        color: #b3b3b3;
-    }
-    #time-pos, #time-dur {
-        width: 8;
-        height: 1;
-        content-align: center middle;
-        color: #b3b3b3;
-    }
-    #seek-bar {
-        width: 1fr;
-        height: 1;
-    }
-    HelpScreen {
-        align: center middle;
-    }
+    #btn-shuffle.on:hover, #btn-loop.on:hover { background: $mint; }
+    #player-right { width: 1fr; min-width: 20; height: 3; align: right middle; }
+    #volume-box { width: 20; height: 3; align: right middle; }
+    .vol-btn { width: 3; color: $muted; }
+    #volume-bar, #volume-readout { margin-top: 1; }
+    #volume-bar { width: 10; height: 1; }
+    #volume-readout { width: 4; height: 1; content-align: right middle; color: $muted; }
+    #time-pos, #time-dur { width: 8; height: 1; content-align: center middle; color: $muted; }
+    #seek-bar { width: 1fr; height: 1; }
+    HelpScreen { align: center middle; }
     #help-card {
         width: 68;
+        max-width: 100%;
         height: auto;
-        background: #181818;
-        color: #e8e8e8;
-        border: round #333333;
+        max-height: 100%;
+        overflow-y: auto;
+        background: $panel;
+        color: $ink;
+        border: round $mint;
         padding: 1 2;
     }
+    .tall TrackItem { margin-bottom: 1; }
+    .wide .view { padding: 1 4 0 4; }
+    .short #tagline { display: none; }
+    .short .nav { height: 2; }
+    .short #search-input { margin: 0 0 1 0; }
+    .short #recommend-label { margin-bottom: 0; }
+    .compact #body, .tiny #body { layout: vertical; }
+    .compact #sidebar, .tiny #sidebar {
+        layout: horizontal;
+        width: 100%;
+        height: 2;
+        padding: 0;
+    }
+    .compact #tagline, .tiny #tagline, .compact #sidebar-keys, .tiny #sidebar-keys,
+    .tiny #logo { display: none; }
+    .compact #logo { width: 12; height: 2; padding: 0 1; }
+    .compact .nav, .tiny .nav {
+        height: 2;
+        width: 1fr;
+        padding: 0;
+        border: none;
+        content-align: center middle;
+    }
+    .compact #nav-now, .tiny #nav-now { width: 15; }
+    .compact .view, .tiny .view { padding: 1 1 0 1; }
+    .compact #player, .tiny #player { height: 7; }
+    .compact #player-top, .tiny #player-top {
+        layout: grid;
+        grid-size: 2 2;
+        grid-columns: 25 1fr;
+        grid-rows: 2 3;
+        height: 5;
+    }
+    .tiny #player-right { display: none; }
+    .compact #player-meta, .tiny #player-meta { column-span: 2; }
+    .tiny #transport { column-span: 2; width: 100%; }
     """
 
     BINDINGS = [
         Binding("ctrl+c", "quit", "Quit", show=False, priority=True),
         Binding("question_mark", "help", "Help", show=False),
         Binding("slash", "focus_search", "Search", show=False),
+        Binding("ctrl+enter", "quick_play", show=False),
+        Binding("down", "browse_tracks", show=False),
         Binding("space", "toggle_pause", "Play/Pause", show=False),
         Binding("n", "next_track", "Next", show=False),
         Binding("p", "previous_track", "Previous", show=False),
@@ -481,6 +354,13 @@ class TPlayApp(App[None]):
     ) -> None:
         super().__init__()
         self.source = source or YouTubeSource()
+        self._streams = self.source.streams if isinstance(self.source, YouTubeSource) else StreamCache()
+        # None marks a speculative lookup. Play can claim it without waiting
+        # for a second worker or blocking the UI thread.
+        self._resolving: dict[str, int | None] = {}
+        self._pending_prefetch: list[Track] = []
+        self._highlight_timer: Timer | None = None
+        self._using_cached_stream = False
         self.player = player
         self.config_path = config_path or default_config_path()
         self.volume = load_volume(self.config_path)
@@ -496,6 +376,13 @@ class TPlayApp(App[None]):
         self.current: Track | None = None
         self.loading = False
         self._search_generation = 0
+        self._quick_generation: int | None = None
+        self._results_query = ""
+        self._preview_query = ""
+        self._submitted_query = ""
+        self._last_quick: tuple[str, Track] | None = None
+        self._search_timer: Timer | None = None
+        self._live_search = os.environ.get("TPLAY_LIVE_SEARCH", "1") != "0"
         self._play_generation = 0
         self._play_label = ""
         self._entry_id: object | None = None
@@ -513,6 +400,9 @@ class TPlayApp(App[None]):
 
     def on_mount(self) -> None:
         self.theme = "textual-dark"
+        if self._live_search:
+            self.query_one("#search-header .page-title", Static).update("Live search")
+        self._set_status("")
         self._boot_player()
         self._paint_identity()
         self._paint_volume()
@@ -538,6 +428,22 @@ class TPlayApp(App[None]):
         self._show_view("search")
         self.query_one("#search-input", Input).focus()
 
+    def action_browse_tracks(self) -> None:
+        if isinstance(self.focused, Input):
+            view = self.query_one("#results" if self.results else "#recommendations", ListView)
+            if view.index is None and view.children:
+                view.index = 0
+            view.focus()
+
+    def action_quick_play(self) -> None:
+        if isinstance(self.screen, HelpScreen) or not self.query_one("#view-search").has_class("visible"):
+            return
+        field = self.query_one("#search-input", Input)
+        if field.value.strip():
+            self._start_search(field.value, quick=True)
+        else:
+            field.focus()
+
     def action_show_search(self) -> None:
         self._show_view("search")
 
@@ -548,9 +454,14 @@ class TPlayApp(App[None]):
         self._show_view("now")
 
     def action_toggle_pause(self) -> None:
-        if self.player is None or self.current is None:
+        if self.player is None or self.loading:
             return
-        self.player.toggle_pause()
+        if self.current is None:
+            self.action_quick_play()
+        elif self.player.snapshot().idle:
+            self._replay_current()
+        else:
+            self.player.toggle_pause()
 
     def action_volume_up(self) -> None:
         if self.muted:
@@ -596,6 +507,7 @@ class TPlayApp(App[None]):
             self._order = []
         try:
             self._paint_shuffle()
+            self._prepare_next()
             if self.current is not None:
                 self._paint_up_next()
             if self.player is not None:
@@ -610,6 +522,7 @@ class TPlayApp(App[None]):
         self.loop = order[(order.index(self.loop) + 1) % len(order)]
         try:
             self._paint_loop()
+            self._prepare_next()
             if self.player is not None:
                 self._paint_skip_buttons(self.player.snapshot())
         except NoMatches:
@@ -657,11 +570,65 @@ class TPlayApp(App[None]):
         if isinstance(focused, ListView):
             focused.action_cursor_up()
 
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id != "search-input" or not self._live_search:
+            return
+        query = " ".join(event.value.split())
+        if self._search_timer:
+            self._search_timer.stop()
+        # A queued Changed event can arrive after Enter was handled.
+        if query and query == self._submitted_query:
+            return
+        if self._preview_query or self._submitted_query:
+            self._submitted_query = ""
+            self._search_generation += 1
+            self._preview_query = ""
+            self._set_status("")
+        # Only preview ordinary song searches. A pasted link must wait for Enter.
+        if (
+            not 3 <= len(query) <= 100
+            or any(c in query for c in ":/.@?=")
+            or classify_query(query) != "search"
+            or isinstance(self.player, DeadPlayer)
+        ):
+            return
+        self._search_timer = event.input.set_timer(0.35, partial(self._preview, query))
+
+    def _preview(self, query: str) -> None:
+        if not self.screen_stack or not isinstance(self.focused, Input):
+            return
+        if query == " ".join(self.focused.value.split()) and query not in {
+            self._results_query, self._submitted_query
+        }:
+            self._start_search(query, preview=True)
+
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id != "search-input":
             return
         event.stop()
         self._start_search(event.value)
+
+    def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
+        if isinstance(event.item, TrackItem) and event.list_view.has_focus:
+            self._schedule_highlight(event.item, hover=False)
+
+    def on_track_item_hovered(self, event: TrackItem.Hovered) -> None:
+        self._schedule_highlight(event.item, hover=True)
+
+    def _schedule_highlight(self, item: TrackItem, *, hover: bool) -> None:
+        if self._highlight_timer:
+            self._highlight_timer.stop()
+        self._highlight_timer = item.set_timer(
+            0.12, partial(self._prepare_highlight, item, hover)
+        )
+
+    def _prepare_highlight(self, item: TrackItem, hover: bool) -> None:
+        if not self.screen_stack or not item.is_mounted or not item.region:
+            return
+        track = item.track
+        selected = item.is_mouse_over if hover else self._highlighted_track() == track
+        if selected and not self._same_track(track) and classify_query(track.query) == "search":
+            self._prefetch(track)
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         if not isinstance(event.item, TrackItem):
@@ -767,6 +734,7 @@ class TPlayApp(App[None]):
             self._entry_id = event.get("playlist_entry_id")
             return
         if name == "playback-restart":
+            self._using_cached_stream = False
             self.loading = False
             self._skip_burst = 0
             self._paint_identity()
@@ -786,6 +754,12 @@ class TPlayApp(App[None]):
             self._advance(1, auto=True)
             return
         if reason == "error":
+            if self.current is not None:
+                self._streams.discard(self.current)
+                if self._using_cached_stream:
+                    # A signed URL can stop working before its stated expiry.
+                    self._begin_playback(self.current)
+                    return
             self.loading = False
             detail = str(event.get("file_error") or "")
             if not detail and self.player is not None:
@@ -811,16 +785,43 @@ class TPlayApp(App[None]):
             return
         self._advance(1, auto=True)
 
-    def _start_search(self, query: str) -> None:
+    def _start_search(self, query: str, *, quick: bool = False, preview: bool = False) -> None:
         query = " ".join(query.split())
         if not query:
             return
+        if self._search_timer:
+            self._search_timer.stop()
+            self._search_timer = None
+        if query == self._submitted_query:
+            if quick and classify_query(query) == "search":
+                self._quick_generation = self._play_generation
+            return
+        self._submitted_query = "" if preview else query
+        self._quick_generation = self._play_generation if quick else None
+        if query == self._preview_query:
+            # Enter or Quick play claims the live request already in flight.
+            self._preview_query = ""
+            return
         self._search_generation += 1
         generation = self._search_generation
+        self._preview_query = query if preview else ""
         kind = classify_query(query)
+        if quick and self._last_quick and query == self._last_quick[0]:
+            track = self._last_quick[1]
+            if self._streams.get(track):
+                self._submitted_query = ""
+                self._quick_finished(generation, [track])
+                return
+        if self.results and query == self._results_query:
+            self._submitted_query = ""
+            if quick:
+                self._quick_finished(generation, self.results)
+            else:
+                self.query_one("#results", ListView).focus()
+            return
         if kind == "search":
             self._set_status(f"Searching{glyphs.glyph('…', '...')}")
-            work = partial(self._search_worker, query, generation)
+            work = partial(self._search_worker, query, generation, quick)
             name = "search"
         else:
             self._set_status(f"Opening link{glyphs.glyph('…', '...')}")
@@ -835,29 +836,53 @@ class TPlayApp(App[None]):
             name=name,
         )
 
-    def _search_worker(self, query: str, generation: int) -> None:
+    def _search_worker(self, query: str, generation: int, quick: bool) -> None:
         try:
-            tracks = self.source.search(query)
+            tracks = self.source.search(query, limit=1) if quick else self.source.search(query)
         except Exception as exc:
             self._deliver(self._search_failed, generation, exc)
             return
-        self._deliver(self._search_finished, generation, tracks)
+        self._deliver(self._search_finished, generation, (query, tracks))
+
+    def _quick_finished(self, generation: int, tracks: list[Track]) -> None:
+        if generation != self._search_generation or self._quick_generation != self._play_generation:
+            return
+        if not tracks:
+            self._set_status("No matches")
+            return
+        self.play_at(tracks[:1], 0)
+        self._show_view("now")
 
     def _search_failed(self, generation: int, exc: BaseException) -> None:
         if generation != self._search_generation:
             return
+        self._preview_query = self._submitted_query = ""
         self._set_status(short_error(exc), error=True)
 
-    def _search_finished(self, generation: int, tracks: list[Track]) -> None:
+    def _search_finished(self, generation: int, result: tuple[str, list[Track]]) -> None:
         if generation != self._search_generation:
             return
+        self._submitted_query = ""
+        query, tracks = result
+        if self._quick_generation is not None:
+            if tracks:
+                self._last_quick = (query, tracks[0])
+            self._quick_finished(generation, tracks)
+            return
+        preview = bool(self._preview_query)
+        self._preview_query = ""
+        if preview and not isinstance(self.focused, Input):
+            return
+        self._results_query = query
         self.results = tracks
         if tracks:
+            for track in tracks[:2]:
+                self._prefetch(track)
             dot = glyphs.glyph("·", ".")
             self._set_status(f"{len(tracks)} results  {dot}  streamed, nothing saved")
         else:
             self._set_status("No matches")
-        self.call_later(self._show_search_results)
+        self.call_later(self._show_search_results, generation, not preview)
 
     def _link_worker(self, query: str, generation: int, kind: str) -> None:
         try:
@@ -874,6 +899,7 @@ class TPlayApp(App[None]):
     ) -> None:
         if generation != self._search_generation:
             return
+        self._submitted_query = ""
         title, tracks, total, kind = payload
         self._queue_tracks(title, tracks, total, kind)
 
@@ -930,12 +956,11 @@ class TPlayApp(App[None]):
             return False
         return not self.player.snapshot().idle
 
-    async def _show_search_results(self) -> None:
-        generation = self._search_generation
+    async def _show_search_results(self, generation: int, focus: bool) -> None:
         await self._mount_tracks("#results", self.results)
         if generation != self._search_generation:
             return
-        if self.results:
+        if self.results and focus:
             results = self.query_one("#results", ListView)
             results.index = 0
             results.focus()
@@ -943,6 +968,7 @@ class TPlayApp(App[None]):
     def _begin_playback(self, track: Track) -> None:
         self.current = track
         self._entry_id = None
+        self._pending_prefetch.clear()
         self._play_generation += 1
         generation = self._play_generation
         self._set_status("")
@@ -959,29 +985,63 @@ class TPlayApp(App[None]):
         if self.player is not None:
             self.player.stop()
         self.loading = True
-        # Start the stream before painting. A row that is still mounting must not cancel playback.
-        # Not exclusive: cancelling a thread worker can drop the resolve, so Next never starts.
-        self.run_worker(
-            partial(self._resolve_worker, track, generation),
-            thread=True,
-            exclusive=False,
-            group="play",
-            exit_on_error=False,
-            name="play",
-        )
+        stream = self._streams.get(track)
+        self._using_cached_stream = stream is not None
+        if stream is not None:
+            self._resolve_ready(generation, stream)
+        else:
+            self._request_stream(track, generation)
         try:
             self._paint_identity()
             self._mark_playing()
         except NoMatches:
             return
 
-    def _resolve_worker(self, track: Track, generation: int) -> None:
-        try:
-            stream = self.source.resolve(track)
-        except Exception as exc:
-            self._deliver(self._resolve_failed, generation, exc)
+    def _prepare_next(self) -> None:
+        if self.queue_index is None or not self.queue or self.loop == "one":
             return
-        self._deliver(self._resolve_ready, generation, stream)
+        for step in (1, 2):
+            index = self._neighbor(step)
+            if index >= len(self.queue) and self.loop == "all" and not self.shuffle:
+                index %= len(self.queue)
+            if 0 <= index < len(self.queue) and index != self.queue_index:
+                self._prefetch(self.queue[index])
+
+    def _prefetch(self, track: Track) -> None:
+        if isinstance(self.player, DeadPlayer) or self._streams.get(track) is not None:
+            return
+        if stream_key(track) in self._resolving:
+            return
+        # Two background slots, plus the latest two candidates while scrolling.
+        # Explicit Play always gets to start immediately or claim an active lookup.
+        if len(self._resolving) >= 2:
+            if track not in self._pending_prefetch:
+                self._pending_prefetch = [*self._pending_prefetch[-1:], track]
+            return
+        self._request_stream(track, None)
+
+    def _request_stream(self, track: Track, generation: int | None) -> None:
+        key = stream_key(track)
+        running = key in self._resolving
+        self._resolving[key] = generation
+        if not running:
+            self.run_worker(self._resolve_worker(track), group="play", name="resolve")
+
+    async def _resolve_worker(self, track: Track) -> None:
+        key = stream_key(track)
+        try:
+            stream = await asyncio.to_thread(self.source.resolve, track)
+        except Exception as exc:
+            generation = self._resolving.pop(key)
+            if generation is not None:
+                self._resolve_failed(generation, exc)
+        else:
+            self._streams.put(track, stream)
+            generation = self._resolving.pop(key)
+            if generation is not None:
+                self._resolve_ready(generation, stream)
+        while self._pending_prefetch and len(self._resolving) < 2:
+            self._prefetch(self._pending_prefetch.pop(0))
 
     def _resolve_failed(self, generation: int, exc: BaseException) -> None:
         if generation != self._play_generation:
@@ -998,6 +1058,9 @@ class TPlayApp(App[None]):
             self.loading = False
             self._set_status(short_error(exc), error=True)
             self._paint_identity()
+        else:
+            self._prepare_next()
+            self.query_one("#track-artist", Static).update(f"Buffering{glyphs.glyph('…', '...')}")
 
     def _build_order(self, start: int | None) -> None:
         """Current song first, then the rest of the queue in random order."""
@@ -1119,6 +1182,7 @@ class TPlayApp(App[None]):
                 and not snapshot.idle
             ):
                 self.loading = False
+                self._using_cached_stream = False
                 self._paint_identity()
             self._paint_progress(snapshot)
             self._paint_play_button(snapshot)
@@ -1129,37 +1193,28 @@ class TPlayApp(App[None]):
     def _paint_identity(self) -> None:
         title = self.query_one("#track-title", Static)
         artist = self.query_one("#track-artist", Static)
-        big = self.query_one("#big-art", Static)
         now_title = self.query_one("#now-title", Static)
         now_artist = self.query_one("#now-artist", Static)
         if self.current is None:
             title.update("Nothing playing")
             artist.update("Search for a song to start")
-            self._paint_cover(big, glyphs.glyph("♫", "*"), "#282828", "#ffffff")
             now_title.update("Nothing playing")
             now_artist.update("Search for a song and press enter")
             self.query_one("#up-next", Static).update("Nothing queued yet")
             return
         track = self.current
-        color = art_color(track.video_id or f"{track.artist} {track.title}")
-        letter = track.title[:1].upper() or glyphs.glyph("♫", "*")
         title.update(track.title)
         if self.loading:
-            artist.update(f"Opening stream{glyphs.glyph('…', '...')}")
+            phase = "Finding stream" if stream_key(track) in self._resolving else "Buffering"
+            artist.update(f"{phase}{glyphs.glyph('…', '...')}")
         else:
             position = ""
             if self.queue_index is not None and self.queue:
                 position = f"   {glyphs.glyph('·', '.')}   {self.queue_index + 1} of {len(self.queue)}"
             artist.update(f"{track.artist}{position}")
-        self._paint_cover(big, letter, color, "#ffffff")
         now_title.update(track.title)
         now_artist.update(track.artist)
         self._paint_up_next()
-
-    def _paint_cover(self, widget: Static, letter: str, background: str, color: str) -> None:
-        widget.update(letter)
-        widget.styles.background = background
-        widget.styles.color = color
 
     def _paint_up_next(self) -> None:
         label = self.query_one("#up-next", Static)
@@ -1178,7 +1233,11 @@ class TPlayApp(App[None]):
         if not indexes:
             label.update("Nothing else in the queue")
             return
-        lines = [f"{index + 1:>2}   {self.queue[index].title}" for index in indexes]
+        dot = glyphs.glyph("·", "-")
+        lines = [
+            f"{index + 1:>2}   {self.queue[index].title}  {dot}  {self.queue[index].artist}"
+            for index in indexes
+        ]
         label.update("\n".join(lines))
 
     def _paint_progress(self, snapshot: PlaybackSnapshot) -> None:
@@ -1203,10 +1262,15 @@ class TPlayApp(App[None]):
             and not snapshot.paused
             and not snapshot.idle
         )
-        label = glyphs.glyph("❚❚", "||") if playing else glyphs.glyph("▶", ">")
+        label = glyphs.glyph("▮ ▮", "| |") if playing else glyphs.glyph("▶", ">")
+        state = "Playing" if playing else "Paused" if not snapshot.idle else "Ready"
+        if self.loading:
+            label = glyphs.glyph("…", "...")
+            state = "Loading"
         if label == self._play_label:
             return
         self._play_label = label
+        self.query_one("#now-note", Static).update(state)
         self.query_one("#btn-play", Static).update(label)
 
     def _paint_shuffle(self) -> None:
@@ -1279,6 +1343,7 @@ class TPlayApp(App[None]):
             status = self.query_one("#status", Static)
         except NoMatches:
             return
+        status.display = bool(text)
         status.update(text)
         status.set_class(error, "error")
 
@@ -1299,7 +1364,16 @@ class TPlayApp(App[None]):
         show_results = bool(self.results)
         self.query_one("#results").set_class(show_results, "show")
         self.query_one("#recommendations").set_class(not show_results, "show")
-        self.query_one("#recommend-label").set_class(not show_results, "show")
+        self.query_one("#recommend-label", Static).update(
+            "SEARCH RESULTS" if show_results else "RECOMMENDED"
+        )
+        if self.queue:
+            count = len(self.queue)
+            hint = f"{count} track" + ("s" if count != 1 else "")
+            if all(track.duration for track in self.queue):
+                length = sum(track.duration or 0 for track in self.queue)
+                hint += f"  {glyphs.glyph('·', '.')}  {format_duration(length)}"
+            self.query_one("#queue-hint", Static).update(hint)
         self.query_one("#queue-list").set_class(bool(self.queue), "show")
         self.query_one("#empty-queue").set_class(not self.queue, "show")
 
@@ -1377,11 +1451,25 @@ class TPlayApp(App[None]):
                 item.set_duration(seconds)
 
     async def _mount_queue_list(self) -> None:
-        await self._mount_tracks("#queue-list", self.queue)
+        view = self.query_one("#queue-list", ListView)
+        rows = view.children
+        # A skip only moves the cursor. Appending a song only needs one row.
+        if len(rows) > len(self.queue) or any(
+            row.track != track for row, track in zip(rows, self.queue)
+        ):
+            await view.clear()
+        start = len(rows)
+        if start < len(self.queue):
+            if start and not self.loading:
+                self._prepare_next()
+            await view.extend([
+                TrackItem(track, index + 1, playing=self._same_track(track))
+                for index, track in enumerate(self.queue[start:], start)
+            ])
+        self._update_empty_states()
         if not self.queue or self.queue_index is None:
             return
-        queue = self.query_one("#queue-list", ListView)
-        queue.index = min(self.queue_index, len(self.queue) - 1)
+        view.index = min(self.queue_index, len(self.queue) - 1)
 
     async def _mount_tracks(self, list_id: str, tracks: list[Track]) -> None:
         async with self._ui_lock:
